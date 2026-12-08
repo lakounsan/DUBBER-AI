@@ -3,7 +3,9 @@ import path from "path";
 import type { ProjectRecord } from "./types.ts";
 
 export const OUTPUT_ROOT = path.resolve(process.cwd(), "DUBBER_OUTPUT");
+export const LEGACY_OUTPUT_ROOT = path.resolve(process.cwd(), "KIKSMA_OUTPUT");
 export const TEMP_UPLOADS = path.resolve(process.cwd(), "tmp_uploads");
+export const DATA_ROOT = path.resolve(OUTPUT_ROOT, ".studio_data");
 
 export function ensureDirectories() {
   if (!fs.existsSync(OUTPUT_ROOT)) {
@@ -11,6 +13,28 @@ export function ensureDirectories() {
   }
   if (!fs.existsSync(TEMP_UPLOADS)) {
     fs.mkdirSync(TEMP_UPLOADS, { recursive: true });
+  }
+  if (!fs.existsSync(DATA_ROOT)) {
+    fs.mkdirSync(DATA_ROOT, { recursive: true });
+  }
+  // Backward-compatible preservation: copy any legacy KIKSMA_OUTPUT project folders
+  // into DUBBER_OUTPUT if not already present (never deletes legacy files).
+  if (fs.existsSync(LEGACY_OUTPUT_ROOT)) {
+    try {
+      for (const entry of fs.readdirSync(LEGACY_OUTPUT_ROOT, {
+        withFileTypes: true,
+      })) {
+        if (!entry.isDirectory()) continue;
+        const target = path.join(OUTPUT_ROOT, entry.name);
+        if (!fs.existsSync(target)) {
+          fs.cpSync(path.join(LEGACY_OUTPUT_ROOT, entry.name), target, {
+            recursive: true,
+          });
+        }
+      }
+    } catch {
+      // Non-fatal legacy sync error
+    }
   }
 }
 

@@ -4,13 +4,17 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AiProvidersView } from "./components/AiProvidersView";
 import { AiStudioView } from "./components/AiStudioView";
+import { AudioMixerView } from "./components/AudioMixerView";
+import { AudioSeparationView } from "./components/AudioSeparationView";
 import { HistoryView } from "./components/HistoryView";
 import { HomeDashboard } from "./components/HomeDashboard";
 import { NavShell } from "./components/NavShell";
 import { NotificationToasts } from "./components/NotificationToasts";
 import { ProjectsQueueView } from "./components/ProjectsQueueView";
 import { SettingsView } from "./components/SettingsView";
+import { TaskQueueView } from "./components/TaskQueueView";
 import { DEFAULT_ENGINE_SETTINGS } from "./i18n/strings";
 import { fetchJsonWithRetry } from "./utils/safeFetchJson";
 import {
@@ -531,7 +535,9 @@ export default function App() {
 
       <NavShell
         activeTab={activeTab}
+        studioSubTab={studioSubTab}
         onSelectTab={setActiveTab}
+        onSelectStudioSubTab={setStudioSubTab}
         uiLang={uiLang}
         onToggleUiLang={() => setUiLang((l) => (l === "km" ? "en" : "km"))}
         onTriggerImport={() => quickImportRef.current?.click()}
@@ -541,7 +547,7 @@ export default function App() {
       />
 
       {/* Main Content Area offset for Desktop Rail + Mobile Bottom Nav */}
-      <main className="md:pl-[220px] pb-24 md:pb-10">
+      <main className="md:pl-[228px] pb-24 md:pb-10">
         <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6">
           {globalError && (
             <div
@@ -627,6 +633,38 @@ export default function App() {
               onJobStarted={() => setStudioJobWatch(true)}
             />
           )}
+
+          {activeTab === "separation" && (
+            <AudioSeparationView
+              uiLang={uiLang}
+              projects={projects}
+              activeProject={activeProject}
+              onSelectProject={setActiveProjectId}
+              onUpdateProject={(updated) =>
+                setProjects((prev) =>
+                  prev.map((p) => (p.id === updated.id ? updated : p))
+                )
+              }
+            />
+          )}
+
+          {activeTab === "mixer" && (
+            <AudioMixerView
+              uiLang={uiLang}
+              projects={projects}
+              activeProject={activeProject}
+              onSelectProject={setActiveProjectId}
+              onUpdateProject={(updated) =>
+                setProjects((prev) =>
+                  prev.map((p) => (p.id === updated.id ? updated : p))
+                )
+              }
+            />
+          )}
+
+          {activeTab === "queue" && <TaskQueueView uiLang={uiLang} />}
+
+          {activeTab === "providers" && <AiProvidersView uiLang={uiLang} />}
 
           {activeTab === "history" && (
             <HistoryView

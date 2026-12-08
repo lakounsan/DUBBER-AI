@@ -315,7 +315,7 @@ export function AiStudioView({
   }
 
   async function handleExportSubtitles(
-    format: "srt" | "vtt" | "ass" | "txt",
+    format: "srt" | "vtt" | "ass" | "txt" | "json",
     useTranslated = true
   ) {
     if (!activeProject) return;
@@ -844,6 +844,55 @@ export function AiStudioView({
               />
             </div>
 
+            {activeProject && (
+              <div className="rounded-xl border border-[#2A1F47] bg-[#18102E] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-purple-200">
+                    Scene Keyframes ({activeProject.scenes?.length || 0})
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      runApiStep(
+                        "extract-scenes",
+                        "/api/recap/extract-scenes",
+                        { projectId: activeProject.id, maxFrames: 6 },
+                        "Scene keyframes extracted via FFmpeg!"
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/40 bg-purple-500/15 px-3 py-1 text-xs font-semibold text-purple-200 hover:bg-purple-500/25 disabled:opacity-50"
+                  >
+                    {busyAction === "extract-scenes" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Film className="h-3.5 w-3.5" />
+                    )}
+                    <span>Extract Scenes</span>
+                  </button>
+                </div>
+                {activeProject.scenes && activeProject.scenes.length > 0 && (
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                    {activeProject.scenes.map((sc) => (
+                      <div
+                        key={sc.id}
+                        className="overflow-hidden rounded-lg border border-[#2A1F47] bg-[#0B0714]"
+                      >
+                        <img
+                          src={`/api/projects/${activeProject.id}/files/${sc.frameFile}`}
+                          alt={`Scene at ${sc.timestampSec}s`}
+                          className="h-14 w-full object-cover"
+                        />
+                        <div className="px-1.5 py-0.5 text-center font-mono-num text-[10px] text-slate-400">
+                          {sc.timestampSec.toFixed(1)}s
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               disabled={
@@ -1251,7 +1300,42 @@ export function AiStudioView({
               </h2>
               {activeProject && (
                 <div className="flex flex-wrap items-center gap-2">
-                  {(["srt", "vtt", "ass", "txt"] as const).map((fmt) => (
+                  <label className="cursor-pointer rounded-lg border border-purple-400/40 bg-purple-500/15 px-3 py-1.5 text-xs font-semibold text-purple-200 hover:bg-purple-500/25">
+                    <span>Import .SRT</span>
+                    <input
+                      type="file"
+                      accept=".srt,text/plain"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!file || !activeProject) return;
+                        try {
+                          const srtContent = await file.text();
+                          const { res, data } = await fetchJsonWithRetry<{
+                            project?: ProjectRecord;
+                            error?: string;
+                          }>("/api/subtitles/import", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              projectId: activeProject.id,
+                              srtContent,
+                            }),
+                          });
+                          if (!res.ok) throw new Error(data.error || "SRT import failed");
+                          if (data.project) onUpdateProject(data.project);
+                          setSubSaved(true);
+                          setTimeout(() => setSubSaved(false), 1800);
+                        } catch (err) {
+                          setErrorMsg(
+                            err instanceof Error ? err.message : "SRT import failed"
+                          );
+                        }
+                      }}
+                    />
+                  </label>
+                  {(["srt", "vtt", "ass", "txt", "json"] as const).map((fmt) => (
                     <button
                       key={fmt}
                       type="button"
@@ -1519,8 +1603,8 @@ export function AiStudioView({
                   <label className="block text-xs text-slate-400 mb-1.5">
                     Output Resolution
                   </label>
-                  <div className="grid grid-cols-4 gap-2">
-                    {(["original", "480p", "720p", "1080p"] as const).map(
+                  <div className="grid grid-cols-5 gap-2">
+                    {(["original", "480p", "720p", "1080p", "4k"] as const).map(
                       (res) => (
                         <button
                           key={res}
@@ -1572,6 +1656,36 @@ export function AiStudioView({
                         }`}
                       >
                         {ar}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    Container Format
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(["mp4", "mkv"] as const).map((fmt) => (
+                      <button
+                        key={fmt}
+                        type="button"
+                        onClick={() =>
+                          onUpdateProject({
+                            ...activeProject,
+                            renderOptions: {
+                              ...activeProject.renderOptions,
+                              container: fmt,
+                            },
+                          })
+                        }
+                        className={`rounded-xl py-2 font-mono-num text-xs font-semibold uppercase border ${
+                          (activeProject.renderOptions.container || "mp4") === fmt
+                            ? "border-purple-400 bg-purple-600/20 text-purple-200"
+                            : "border-[#3B2963] bg-[#1E1436] text-slate-300"
+                        }`}
+                      >
+                        .{fmt}
                       </button>
                     ))}
                   </div>

@@ -25,15 +25,47 @@ import {
 import {
   adjustWavSpeedAndOffset,
   buildAssContent,
+  buildJsonSubtitleContent,
   buildSrtContent,
+  buildTxtContent,
   buildVttContent,
   checkFfmpegAvailable,
   extractAudio,
+  extractSceneKeyframes,
   extractThumbnail,
+  extractWaveformPeaks,
+  mixMultitrackAudio,
   mixTimedWavClips,
+  parseSrtContent,
   probeVideo,
   renderFinalVideo,
 } from "./server/ffmpegService.ts";
+import {
+  listProvidersPublic,
+  testProviderConnection,
+  updateProviderConfig,
+} from "./server/providerVault.ts";
+import {
+  addGlossaryEntry,
+  deleteGlossaryEntry,
+  listGlossary,
+  listTranslationMemory,
+} from "./server/glossaryService.ts";
+import {
+  synthesizeWithSelectedProvider,
+  transcribeWithSelectedProvider,
+  translateWithSelectedProvider,
+} from "./server/multiProviderService.ts";
+import {
+  getSeparationEngineStatus,
+  separateAudioWithDemucs,
+} from "./server/audioSeparationService.ts";
+import {
+  cancelJob,
+  createJob,
+  listJobs,
+  updateJob,
+} from "./server/jobQueue.ts";
 import {
   appendProjectLog,
   deleteProjectFolder,
@@ -49,7 +81,9 @@ import {
   TEMP_UPLOADS,
 } from "./server/storage.ts";
 import type {
+  AudioMixTrack,
   EngineSettings,
+  ExternalProviderId,
   ProjectRecord,
   RenderOptions,
   SubtitleSegment,
@@ -773,7 +807,7 @@ async function startServer() {
       useTranslated = true,
     } = req.body as {
       segments: SubtitleSegment[];
-      format: "srt" | "vtt" | "ass" | "txt";
+      format: "srt" | "vtt" | "ass" | "txt" | "json";
       style?: SubtitleStyle;
       useTranslated?: boolean;
     };
@@ -783,13 +817,49 @@ async function startServer() {
     else if (format === "ass")
       content = buildAssContent(segments, style, useTranslated);
     else if (format === "txt") {
-      content = segments
-        .map((s) => (useTranslated ? s.translatedText || s.originalText : s.originalText))
-        .join("\n");
+      content = buildTxtContent(segments, useTranslated);
+    } else if (format === "json") {
+      content = buildJsonSubtitleContent(segments);
     } else {
       content = buildSrtContent(segments, useTranslated);
     }
     res.json({ content, format });
+  });
+
+  app.post("/api/subtitles/import", (req, res) => {
+    const { projectId, srtContent } = req.body as {
+      projectId?: string;
+      srtContent?: string;
+    };
+    if (!srtContent || !srtContent.trim()) {
+      return res.status(400).json({ error: "SRT content is required." });
+    }
+    const segments = parseSrtContent(srtContent);
+    if (segments.length === 0) {
+      return res
+        .status(400)
+        .json({ error: "No valid subtitle entries found in SRT content." });
+    }
+    if (projectId) {
+      const project = findProjectById(projectId);
+      if (project) {
+        project.segments = segments;
+        const dir = getProjectDir(project.folderName);
+        fs.writeFileSync(
+          path.join(dir, "Khmer_Subtitles.srt"),
+          buildSrtContent(segments, true),
+          "utf-8"
+        );
+        project.files.subtitlesSrt = "Khmer_Subtitles.srt";
+        saveProjectSettings(project);
+        appendProjectLog(
+          project.folderName,
+          `Imported ${segments.length} subtitle segments from SRT.`
+        );
+        return res.json({ project, segments });
+      }
+    }
+    res.json({ segments });
   });
 
   app.post("/api/voices/generate", async (req, res) => {
@@ -797,17 +867,32 @@ async function startServer() {
       const {
         text,
         voiceName = "Kore",
-        style = "Clear, expressive Khmer narrator voice",
+        style = "Clear, expressive narrator voice",
         speed = 1.0,
+        pitch = "+0Hz",
+        provider = "gemini",
       } = req.body as {
         text: string;
         voiceName?: string;
         style?: string;
         speed?: number;
+        pitch?: string;
+        provider?: ExternalProviderId;
       };
 
-      const wavBuffer = await generateSpeechWavBuffer({ text, voiceName, style });
-      if (Math.abs((speed || 1.0) - 1.0) > 0.02) {
+      const wavBuffer =
+        provider && provider !== "gemini"
+          ? await synthesizeWithSelectedProvider({
+              provider,
+              text,
+              voiceName,
+              speed,
+              pitch,
+              styleInstruction: style,
+            })
+          : await generateSpeechWavBuffer({ text, voiceName, style });
+
+      if (provider === "gemini" && Math.abs((speed || 1.0) - 1.0) > 0.02) {
         const tmpIn = path.join(TEMP_UPLOADS, `tts_in_${Date.now()}.wav`);
         const tmpOut = path.join(TEMP_UPLOADS, `tts_out_${Date.now()}.wav`);
         fs.writeFileSync(tmpIn, wavBuffer);
@@ -818,12 +903,14 @@ async function startServer() {
         return res.json({
           audioBase64: adjusted.toString("base64"),
           mimeType: "audio/wav",
+          provider,
         });
       }
 
       res.json({
         audioBase64: wavBuffer.toString("base64"),
         mimeType: "audio/wav",
+        provider,
       });
     } catch (err) {
       const { status, message } = formatError(err);
@@ -942,11 +1029,23 @@ async function startServer() {
         );
       }
 
-      const voiceWavPath = project.files.khmerVoice
-        ? path.join(dir, project.files.khmerVoice)
-        : undefined;
-      const outName = mode === "recap" ? "Story_Recap.mp4" : "Khmer_Dubbed.mp4";
+      const voiceWavPath = project.files.mixedAudio
+        ? path.join(dir, project.files.mixedAudio)
+        : project.files.khmerVoice
+          ? path.join(dir, project.files.khmerVoice)
+          : undefined;
+      const ext: "mp4" | "mkv" =
+        project.renderOptions.container === "mkv" ? "mkv" : "mp4";
+      const outName =
+        mode === "recap" ? `Story_Recap.${ext}` : `Khmer_Dubbed.${ext}`;
       const outPath = path.join(dir, outName);
+
+      const job = createJob({
+        projectId: project.id,
+        projectTitle: project.title,
+        type: "render",
+        message: `Rendering ${outName} (${project.renderOptions.resolution})`,
+      });
 
       const renderResult = await renderFinalVideo({
         videoPath,
@@ -961,6 +1060,7 @@ async function startServer() {
         onProgress: (pct) => {
           project.progress = pct;
           saveProjectSettings(project);
+          updateJob(job.id, { progress: pct });
         },
         onSpawn: (proc) => activeRenderProcesses.set(project.id, proc),
       });
@@ -969,9 +1069,28 @@ async function startServer() {
       if (mode === "recap") project.files.recapVideo = outName;
       else project.files.dubbedVideo = outName;
 
+      const sizeBytes = fs.existsSync(outPath) ? fs.statSync(outPath).size : 0;
+      project.exportHistory = [
+        {
+          id: `exp_${Date.now()}`,
+          filename: outName,
+          format: ext,
+          resolution: project.renderOptions.resolution,
+          sizeBytes,
+          createdAt: new Date().toISOString(),
+        },
+        ...(project.exportHistory || []),
+      ].slice(0, 30);
+
       project.status = "Completed";
       project.progress = 100;
       saveProjectSettings(project);
+      updateJob(job.id, {
+        status: "completed",
+        progress: 100,
+        message: `Rendered ${outName} (${renderResult.usedEncoder})`,
+        logLine: `Render complete: ${outName}`,
+      });
       appendProjectLog(
         project.folderName,
         `Rendered ${outName} successfully (${renderResult.usedEncoder}).`
@@ -1177,6 +1296,356 @@ async function startServer() {
     }
   });
 
+  // ------------------------------------------------------------------
+  // 7. Pro Platform Extensions: Multi-Provider Vault, Glossary, Demucs, Mixer, Scenes & Jobs
+  // ------------------------------------------------------------------
+  app.get("/api/providers/vault", async (_req, res) => {
+    try {
+      const providers = await listProvidersPublic();
+      res.json({ providers });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/providers/vault/:id", async (req, res) => {
+    try {
+      const id = req.params.id as ExternalProviderId;
+      updateProviderConfig(id, req.body || {});
+      const providers = await listProvidersPublic();
+      res.json({ providers });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/providers/vault/:id/test", async (req, res) => {
+    try {
+      const id = req.params.id as ExternalProviderId;
+      const result = await testProviderConnection(id);
+      const providers = await listProvidersPublic();
+      res.json({ result, providers });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get("/api/glossary", (_req, res) => {
+    res.json({ glossary: listGlossary(), memoryCount: listTranslationMemory().length });
+  });
+
+  app.post("/api/glossary", (req, res) => {
+    const { source, target, sourceLang, targetLang, notes } = req.body as {
+      source?: string;
+      target?: string;
+      sourceLang?: string;
+      targetLang?: string;
+      notes?: string;
+    };
+    if (!source?.trim() || !target?.trim()) {
+      return res.status(400).json({ error: "Both source and target terms are required." });
+    }
+    const entry = addGlossaryEntry({ source, target, sourceLang, targetLang, notes });
+    res.json({ entry, glossary: listGlossary() });
+  });
+
+  app.delete("/api/glossary/:id", (req, res) => {
+    deleteGlossaryEntry(req.params.id);
+    res.json({ glossary: listGlossary() });
+  });
+
+  app.get("/api/translation-memory", (_req, res) => {
+    res.json({ entries: listTranslationMemory() });
+  });
+
+  app.post("/api/transcription/provider", async (req, res) => {
+    const { projectId, provider = "gemini", settings } = req.body as {
+      projectId: string;
+      provider?: ExternalProviderId;
+      settings?: Partial<EngineSettings>;
+    };
+    const project = findProjectById(projectId);
+    if (!project) return res.status(404).json({ error: "Project not found." });
+
+    const job = createJob({
+      projectId: project.id,
+      projectTitle: project.title,
+      type: "transcribe",
+      message: `Transcribing with ${provider}`,
+    });
+
+    try {
+      const dir = getProjectDir(project.folderName);
+      const audioPath = path.join(dir, project.files.extractedAudio || "extracted_audio.mp3");
+      if (!fs.existsSync(audioPath)) {
+        const vid = path.join(dir, project.files.originalVideo || "");
+        if (!fs.existsSync(vid)) throw new Error("No video or audio file found.");
+        await extractAudio(vid, audioPath);
+        project.files.extractedAudio = "extracted_audio.mp3";
+      }
+
+      const result = await transcribeWithSelectedProvider({
+        provider,
+        audioPath,
+        durationSec: project.videoMeta?.durationSec || 30,
+        settings,
+        targetLanguage: project.targetLanguage,
+      });
+
+      project.sourceLanguage = result.detectedLanguage;
+      project.segments = result.segments;
+      saveProjectSettings(project);
+      updateJob(job.id, {
+        status: "completed",
+        progress: 100,
+        message: `Transcribed ${result.segments.length} segments via ${provider}`,
+      });
+      res.json({ project, detectedLanguage: result.detectedLanguage });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      updateJob(job.id, { status: "failed", error: message, message });
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/translation/provider", async (req, res) => {
+    const {
+      projectId,
+      provider = "gemini",
+      targetLanguage = "Khmer",
+      mode = "natural",
+      settings,
+    } = req.body as {
+      projectId: string;
+      provider?: ExternalProviderId;
+      targetLanguage?: string;
+      mode?: string;
+      settings?: Partial<EngineSettings>;
+    };
+    const project = findProjectById(projectId);
+    if (!project) return res.status(404).json({ error: "Project not found." });
+
+    const job = createJob({
+      projectId: project.id,
+      projectTitle: project.title,
+      type: "translate",
+      message: `Translating to ${targetLanguage} via ${provider}`,
+    });
+
+    try {
+      const translated = await translateWithSelectedProvider({
+        provider,
+        segments: project.segments,
+        targetLanguage,
+        mode,
+        settings,
+      });
+      project.targetLanguage = targetLanguage;
+      project.segments = translated;
+      const dir = getProjectDir(project.folderName);
+      fs.writeFileSync(
+        path.join(dir, "Khmer_Subtitles.srt"),
+        buildSrtContent(translated, true),
+        "utf-8"
+      );
+      project.files.subtitlesSrt = "Khmer_Subtitles.srt";
+      saveProjectSettings(project);
+      updateJob(job.id, {
+        status: "completed",
+        progress: 100,
+        message: `Translated ${translated.length} segments to ${targetLanguage}`,
+      });
+      res.json({ project });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      updateJob(job.id, { status: "failed", error: message, message });
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get("/api/audio/separation/status", async (_req, res) => {
+    const engines = await getSeparationEngineStatus();
+    res.json({ engines });
+  });
+
+  app.post("/api/audio/separate", async (req, res) => {
+    const { projectId, model = "htdemucs", device = "cpu" } = req.body as {
+      projectId: string;
+      model?: string;
+      device?: "cpu" | "cuda";
+    };
+    const project = findProjectById(projectId);
+    if (!project) return res.status(404).json({ error: "Project not found." });
+
+    const job = createJob({
+      projectId: project.id,
+      projectTitle: project.title,
+      type: "separate",
+      message: `Separating vocals & instrumental with Demucs (${model})`,
+    });
+
+    try {
+      const dir = getProjectDir(project.folderName);
+      const audioPath = path.join(dir, project.files.extractedAudio || "extracted_audio.mp3");
+      if (!fs.existsSync(audioPath)) {
+        const videoPath = path.join(dir, project.files.originalVideo || "");
+        if (!fs.existsSync(videoPath)) {
+          throw new Error("No audio or original video found in project.");
+        }
+        await extractAudio(videoPath, audioPath);
+        project.files.extractedAudio = "extracted_audio.mp3";
+      }
+
+      const { vocalsFile, instrumentalFile } = await separateAudioWithDemucs({
+        inputAudioPath: audioPath,
+        projectDir: dir,
+        model,
+        device,
+        onLog: (line) => updateJob(job.id, { logLine: line, progress: 50 }),
+      });
+
+      project.files.vocalsStem = vocalsFile;
+      project.files.instrumentalStem = instrumentalFile;
+      saveProjectSettings(project);
+      appendProjectLog(
+        project.folderName,
+        `Separated stems via Demucs: ${vocalsFile}, ${instrumentalFile}`
+      );
+      updateJob(job.id, {
+        status: "completed",
+        progress: 100,
+        message: "Vocal & instrumental separation completed",
+      });
+      res.json({ project, vocalsFile, instrumentalFile });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      updateJob(job.id, { status: "failed", error: message, message });
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get("/api/audio/waveform/:projectId", async (req, res) => {
+    try {
+      const project = findProjectById(req.params.projectId);
+      if (!project) return res.status(404).json({ error: "Project not found." });
+      const file =
+        String(req.query.file || "") ||
+        project.files.extractedAudio ||
+        project.files.originalVideo ||
+        "";
+      const dir = getProjectDir(project.folderName);
+      const fullPath = path.join(dir, path.basename(file));
+      if (!file || !fs.existsSync(fullPath)) {
+        return res.json({ peaks: [], file });
+      }
+      const peaks = await extractWaveformPeaks(fullPath, 100);
+      res.json({ peaks, file: path.basename(file) });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post(
+    "/api/audio/upload-track/:projectId",
+    upload.single("audio"),
+    (req, res) => {
+      const project = findProjectById(req.params.projectId);
+      if (!project) return res.status(404).json({ error: "Project not found." });
+      const file = req.file;
+      if (!file) return res.status(400).json({ error: "Audio file is required." });
+
+      const dir = getProjectDir(project.folderName);
+      const safeName = `track_${Date.now()}_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const dest = path.join(dir, safeName);
+      fs.renameSync(file.path, dest);
+      res.json({ filename: safeName });
+    }
+  );
+
+  app.post("/api/audio/mix", async (req, res) => {
+    const { projectId, tracks = [] } = req.body as {
+      projectId: string;
+      tracks: AudioMixTrack[];
+    };
+    const project = findProjectById(projectId);
+    if (!project) return res.status(404).json({ error: "Project not found." });
+
+    const job = createJob({
+      projectId: project.id,
+      projectTitle: project.title,
+      type: "mix",
+      message: `Mixing ${tracks.length} audio tracks via FFmpeg`,
+    });
+
+    try {
+      const dir = getProjectDir(project.folderName);
+      const outFile = "Mixed_Master.wav";
+      const outPath = path.join(dir, outFile);
+      await mixMultitrackAudio({ tracks, projectDir: dir, outputWavPath: outPath });
+
+      project.audioMixTracks = tracks;
+      project.files.mixedAudio = outFile;
+      saveProjectSettings(project);
+      appendProjectLog(project.folderName, `Mixed multitrack audio -> ${outFile}`);
+      updateJob(job.id, {
+        status: "completed",
+        progress: 100,
+        message: `Mixed master saved to ${outFile}`,
+      });
+      res.json({ project, mixedFile: outFile });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      updateJob(job.id, { status: "failed", error: message, message });
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/recap/extract-scenes", async (req, res) => {
+    const { projectId, maxFrames = 6 } = req.body as {
+      projectId: string;
+      maxFrames?: number;
+    };
+    const project = findProjectById(projectId);
+    if (!project) return res.status(404).json({ error: "Project not found." });
+
+    try {
+      const dir = getProjectDir(project.folderName);
+      const videoPath = path.join(dir, project.files.originalVideo || "");
+      if (!fs.existsSync(videoPath)) {
+        return res.status(400).json({ error: "Original video file not found." });
+      }
+      const scenes = await extractSceneKeyframes({
+        videoPath,
+        projectDir: dir,
+        durationSec: project.videoMeta?.durationSec || 30,
+        maxFrames,
+      });
+      project.scenes = scenes;
+      saveProjectSettings(project);
+      appendProjectLog(
+        project.folderName,
+        `Extracted ${scenes.length} scene keyframes for Story Recap.`
+      );
+      res.json({ project, scenes });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get("/api/jobs", (_req, res) => {
+    res.json({ jobs: listJobs() });
+  });
+
+  app.post("/api/jobs/:id/cancel", (req, res) => {
+    const ok = cancelJob(req.params.id);
+    res.json({ ok, jobs: listJobs() });
+  });
+
   // Guarantee all unmatched /api/* routes and middleware errors return JSON (never HTML)
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
@@ -1222,7 +1691,7 @@ async function startServer() {
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`DUBBER AI running on http://localhost:${PORT}`);
+    console.log(`AI VIDEO TRANSLATOR PRO running on http://localhost:${PORT}`);
   });
 }
 

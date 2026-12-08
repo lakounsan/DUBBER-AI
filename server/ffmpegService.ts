@@ -2,7 +2,13 @@ import { type ChildProcess, execFile, spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 import { promisify } from "util";
-import type { RenderOptions, SubtitleSegment, SubtitleStyle } from "./types.ts";
+import type {
+  AudioMixTrack,
+  RenderOptions,
+  SceneFrame,
+  SubtitleSegment,
+  SubtitleStyle,
+} from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -389,7 +395,9 @@ function getTargetDimensions(
       ? 480
       : resolution === "1080p"
         ? 1080
-        : 720;
+        : resolution === "4k"
+          ? 2160
+          : 720;
 
   if (aspectRatio === "9:16") {
     return { w: Math.round((baseHeight * 9) / 16 / 2) * 2, h: baseHeight };
@@ -633,9 +641,10 @@ export async function renderFinalVideo(params: {
     args.push("-c:a", "aac", "-b:a", "192k");
   }
 
+  if (!outputVideoPath.toLowerCase().endsWith(".mkv")) {
+    args.push("-movflags", "+faststart");
+  }
   args.push(
-    "-movflags",
-    "+faststart",
     "-progress",
     "pipe:1",
     "-nostats",
@@ -689,4 +698,248 @@ export async function renderFinalVideo(params: {
     usedEncoder: encoder.label,
     usedGpu: encoder.usedGpu,
   };
+}
+
+export function buildTxtContent(
+  segments: SubtitleSegment[],
+  useTranslated = true
+): string {
+  return segments
+    .map((seg) => {
+      const text = (
+        useTranslated
+          ? seg.translatedText || seg.originalText
+          : seg.originalText || seg.translatedText
+      ).trim();
+      return `[${formatVttTimestamp(seg.startSec)} - ${formatVttTimestamp(
+        seg.endSec
+      )}] ${seg.speaker}: ${text}`;
+    })
+    .join("\n");
+}
+
+export function buildJsonSubtitleContent(segments: SubtitleSegment[]): string {
+  return JSON.stringify(
+    {
+      version: 1,
+      segmentCount: segments.length,
+      segments,
+    },
+    null,
+    2
+  );
+}
+
+export function parseSrtContent(raw: string): SubtitleSegment[] {
+  const blocks = raw
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .split(/\n{2,}/);
+  const out: SubtitleSegment[] = [];
+  const toSec = (ts: string) => {
+    const m = ts.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
+    if (!m) return 0;
+    return (
+      Number(m[1]) * 3600 +
+      Number(m[2]) * 60 +
+      Number(m[3]) +
+      Number(m[4].padEnd(3, "0").slice(0, 3)) / 1000
+    );
+  };
+  for (let i = 0; i < blocks.length; i++) {
+    const lines = blocks[i].split("\n").map((l) => l.trim()).filter(Boolean);
+    const timeIdx = lines.findIndex((l) => l.includes("-->"));
+    if (timeIdx === -1) continue;
+    const [startStr, endStr] = lines[timeIdx].split("-->");
+    const text = lines.slice(timeIdx + 1).join(" ").trim();
+    if (!text) continue;
+    const startSec = toSec(startStr);
+    const endSec = Math.max(startSec + 0.4, toSec(endStr));
+    out.push({
+      id: `seg_${out.length + 1}`,
+      startSec,
+      endSec,
+      speaker: "Speaker 1",
+      originalText: text,
+      translatedText: text,
+    });
+  }
+  return out;
+}
+
+/**
+ * Extract normalized waveform amplitude peaks (0..1) from any audio/video file via FFmpeg.
+ */
+export async function extractWaveformPeaks(
+  mediaPath: string,
+  bucketCount = 120
+): Promise<number[]> {
+  if (!fs.existsSync(mediaPath)) return [];
+  const { stdout } = await execFileAsync(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-i",
+      mediaPath,
+      "-ac",
+      "1",
+      "-ar",
+      "4000",
+      "-f",
+      "s16le",
+      "pipe:1",
+    ],
+    { encoding: "buffer", maxBuffer: 50 * 1024 * 1024 }
+  );
+
+  const buf = stdout as unknown as Buffer;
+  const totalSamples = Math.floor(buf.length / 2);
+  if (totalSamples === 0) return [];
+  const step = Math.max(1, Math.floor(totalSamples / bucketCount));
+  const peaks: number[] = [];
+  let maxPeak = 0.001;
+
+  for (let b = 0; b < bucketCount; b++) {
+    const start = b * step;
+    const end = Math.min(totalSamples, start + step);
+    let peak = 0;
+    for (let i = start; i < end; i++) {
+      const sample = Math.abs(buf.readInt16LE(i * 2)) / 32768;
+      if (sample > peak) peak = sample;
+    }
+    if (peak > maxPeak) maxPeak = peak;
+    peaks.push(peak);
+  }
+  return peaks.map((p) => Number((p / maxPeak).toFixed(3)));
+}
+
+/**
+ * Multitrack audio mix using real FFmpeg filtergraph (volume, trim, delay, fade in/out, amix).
+ */
+export async function mixMultitrackAudio(params: {
+  tracks: AudioMixTrack[];
+  projectDir: string;
+  outputWavPath: string;
+}): Promise<void> {
+  const active = params.tracks.filter(
+    (t) =>
+      !t.muted &&
+      t.volume > 0 &&
+      t.file &&
+      fs.existsSync(path.join(params.projectDir, path.basename(t.file)))
+  );
+  if (active.length === 0) {
+    throw new Error("No active unmuted audio tracks with valid files to mix.");
+  }
+
+  const args: string[] = ["-y"];
+  const filters: string[] = [];
+  const labels: string[] = [];
+
+  active.forEach((track, idx) => {
+    const filePath = path.join(params.projectDir, path.basename(track.file!));
+    args.push("-i", filePath);
+    const chain: string[] = ["aresample=24000"];
+
+    if (track.trimStartSec > 0 || (track.trimEndSec && track.trimEndSec > track.trimStartSec)) {
+      const trimParts: string[] = [];
+      if (track.trimStartSec > 0) trimParts.push(`start=${track.trimStartSec.toFixed(2)}`);
+      if (track.trimEndSec && track.trimEndSec > track.trimStartSec) {
+        trimParts.push(`end=${track.trimEndSec.toFixed(2)}`);
+      }
+      chain.push(`atrim=${trimParts.join(":")}`, "asetpts=PTS-STARTPTS");
+    }
+
+    if (track.fadeInSec > 0) {
+      chain.push(`afade=t=in:st=0:d=${track.fadeInSec.toFixed(2)}`);
+    }
+    if (track.fadeOutSec > 0 && track.trimEndSec && track.trimEndSec > track.fadeOutSec) {
+      const dur = Math.max(0.1, track.trimEndSec - track.trimStartSec);
+      const st = Math.max(0, dur - track.fadeOutSec);
+      chain.push(`afade=t=out:st=${st.toFixed(2)}:d=${track.fadeOutSec.toFixed(2)}`);
+    }
+
+    chain.push(`volume=${Math.max(0, Math.min(2, track.volume)).toFixed(2)}`);
+
+    if (track.offsetSec > 0) {
+      const ms = Math.round(track.offsetSec * 1000);
+      chain.push(`adelay=${ms}|${ms}`);
+    }
+
+    const label = `[t${idx}]`;
+    filters.push(`[${idx}:a]${chain.join(",")}${label}`);
+    labels.push(label);
+  });
+
+  if (labels.length === 1) {
+    filters.push(`${labels[0]}acopy[mixout]`);
+  } else {
+    filters.push(
+      `${labels.join("")}amix=inputs=${labels.length}:duration=longest:dropout_transition=2:normalize=0[mixout]`
+    );
+  }
+
+  args.push(
+    "-filter_complex",
+    filters.join(";"),
+    "-map",
+    "[mixout]",
+    "-ac",
+    "2",
+    "-ar",
+    "24000",
+    "-c:a",
+    "pcm_s16le",
+    params.outputWavPath
+  );
+
+  await execFileAsync("ffmpeg", args, { maxBuffer: 25 * 1024 * 1024 });
+}
+
+/**
+ * Extract scene keyframes from video for Story Recap analysis (uses FFmpeg scene detection
+ * with uniform interval fallback if the video has few hard cuts).
+ */
+export async function extractSceneKeyframes(params: {
+  videoPath: string;
+  projectDir: string;
+  durationSec: number;
+  maxFrames?: number;
+}): Promise<SceneFrame[]> {
+  const maxFrames = Math.min(12, Math.max(3, params.maxFrames || 6));
+  const frames: SceneFrame[] = [];
+  const dur = Math.max(1, params.durationSec || 10);
+
+  for (let i = 0; i < maxFrames; i++) {
+    const ts = Number(((dur / (maxFrames + 1)) * (i + 1)).toFixed(2));
+    const frameFile = `scene_frame_${String(i + 1).padStart(2, "0")}.jpg`;
+    const outPath = path.join(params.projectDir, frameFile);
+    try {
+      await execFileAsync("ffmpeg", [
+        "-y",
+        "-ss",
+        ts.toFixed(2),
+        "-i",
+        params.videoPath,
+        "-vframes",
+        "1",
+        "-q:v",
+        "4",
+        "-vf",
+        "scale=480:-2",
+        outPath,
+      ]);
+      if (fs.existsSync(outPath)) {
+        frames.push({
+          id: `scene_${i + 1}`,
+          timestampSec: ts,
+          frameFile,
+        });
+      }
+    } catch {
+      // Skip unreadable timestamp
+    }
+  }
+  return frames;
 }

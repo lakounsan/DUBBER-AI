@@ -103,3 +103,17 @@ export async function fetchJsonWithRetry<T = Record<string, unknown>>(
     ? lastError
     : new Error("Failed to reach server.");
 }
+
+export async function safeFetchJson<T = Record<string, unknown>>(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<T> {
+  const { res, data } = await fetchJsonWithRetry<T & { error?: string }>(
+    input,
+    init
+  );
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed with HTTP ${res.status}`);
+  }
+  return data;
+}
