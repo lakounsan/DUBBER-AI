@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { syncJobToMongo } from "./db.ts";
 import { DATA_ROOT, ensureDirectories } from "./storage.ts";
 import type { BackgroundJobRecord } from "./types.ts";
 
@@ -72,6 +73,7 @@ export function createJob(params: {
   jobs.unshift(job);
   if (jobs.length > MAX_STORED_JOBS) jobs.length = MAX_STORED_JOBS;
   persistJobs();
+  void syncJobToMongo(job);
   return job;
 }
 
@@ -101,6 +103,7 @@ export function updateJob(
     cancelHandlers.delete(jobId);
   }
   persistJobs();
+  void syncJobToMongo(job);
 }
 
 export function registerJobCanceller(jobId: string, fn: () => void) {
@@ -125,5 +128,6 @@ export function cancelJob(jobId: string): boolean {
   job.logs.push(`[${new Date().toISOString()}] Cancelled by user`);
   job.updatedAt = new Date().toISOString();
   persistJobs();
+  void syncJobToMongo(job);
   return true;
 }

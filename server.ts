@@ -67,6 +67,11 @@ import {
   updateJob,
 } from "./server/jobQueue.ts";
 import {
+  getDatabaseStatus,
+  initDatabase,
+  migrateLocalDataToMongo,
+} from "./server/db.ts";
+import {
   appendProjectLog,
   deleteProjectFolder,
   ensureDirectories,
@@ -1646,6 +1651,54 @@ async function startServer() {
     res.json({ ok, jobs: listJobs() });
   });
 
+  // ------------------------------------------------------------------
+  // 8. MongoDB Database Status, Reconnect & Migration
+  // ------------------------------------------------------------------
+  app.get("/api/database/status", async (_req, res) => {
+    try {
+      const status = await getDatabaseStatus();
+      res.json({ database: status });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/database/reconnect", async (_req, res) => {
+    try {
+      const result = await initDatabase();
+      if (result.connected) {
+        await migrateLocalDataToMongo({
+          projects: listProjects(),
+          glossary: listGlossary(),
+          translationMemory: listTranslationMemory(),
+          jobs: listJobs(),
+        });
+      }
+      const database = await getDatabaseStatus();
+      res.json({ ok: result.connected, error: result.error, database });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post("/api/database/migrate", async (_req, res) => {
+    try {
+      const migrated = await migrateLocalDataToMongo({
+        projects: listProjects(),
+        glossary: listGlossary(),
+        translationMemory: listTranslationMemory(),
+        jobs: listJobs(),
+      });
+      const database = await getDatabaseStatus();
+      res.json({ ok: true, migrated, database });
+    } catch (err) {
+      const { status, message } = formatError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
   // Guarantee all unmatched /api/* routes and middleware errors return JSON (never HTML)
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
@@ -1688,6 +1741,16 @@ async function startServer() {
         res.status(404).send("Build artifacts not found.");
       }
     });
+  }
+
+  const dbInit = await initDatabase();
+  if (dbInit.connected) {
+    await migrateLocalDataToMongo({
+      projects: listProjects(),
+      glossary: listGlossary(),
+      translationMemory: listTranslationMemory(),
+      jobs: listJobs(),
+    }).catch((err) => console.error("[DB] Initial sync warning:", err));
   }
 
   app.listen(PORT, "0.0.0.0", () => {

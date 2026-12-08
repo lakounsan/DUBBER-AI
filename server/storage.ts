@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { deleteProjectFromMongo, syncProjectToMongo } from "./db.ts";
 import type { ProjectRecord } from "./types.ts";
 
 export const OUTPUT_ROOT = path.resolve(process.cwd(), "DUBBER_OUTPUT");
@@ -79,6 +80,7 @@ export function saveProjectSettings(project: ProjectRecord) {
   const settingsPath = path.join(dir, "Project_Settings.json");
   project.updatedAt = new Date().toISOString();
   fs.writeFileSync(settingsPath, JSON.stringify(project, null, 2), "utf-8");
+  void syncProjectToMongo(project);
 }
 
 export function listProjects(): ProjectRecord[] {
@@ -146,6 +148,7 @@ export function deleteProjectFolder(projectId: string): boolean {
   if (fs.existsSync(dir)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  void deleteProjectFromMongo(projectId);
   return true;
 }
 

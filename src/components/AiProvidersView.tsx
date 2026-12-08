@@ -3,6 +3,7 @@ import {
   BookMarked,
   CheckCircle2,
   Cpu,
+  Database,
   KeyRound,
   Loader2,
   Plus,
@@ -42,22 +43,87 @@ export function AiProvidersView({ uiLang }: AiProvidersViewProps) {
   const [newTarget, setNewTarget] = useState("");
   const [newLang, setNewLang] = useState("Khmer");
 
+  // MongoDB Database status
+  const [dbStatus, setDbStatus] = useState<{
+    engine: "mongodb" | "filesystem";
+    connected: boolean;
+    uriConfigured: boolean;
+    dbName: string;
+    collections: {
+      projects: number;
+      glossary: number;
+      translationMemory: number;
+      jobs: number;
+    };
+    lastError?: string;
+  } | null>(null);
+  const [dbBusy, setDbBusy] = useState(false);
+  const [dbMsg, setDbMsg] = useState<string | null>(null);
+
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [pRes, gRes] = await Promise.all([
+      const [pRes, gRes, dRes] = await Promise.all([
         safeFetchJson<{ providers: ProviderConfigPublic[] }>(
           "/api/providers/vault"
         ),
         safeFetchJson<{ glossary: GlossaryEntry[]; memoryCount: number }>(
           "/api/glossary"
         ),
+        safeFetchJson<{ database: typeof dbStatus }>("/api/database/status"),
       ]);
       setProviders(pRes.providers || []);
       setGlossary(gRes.glossary || []);
       setMemoryCount(gRes.memoryCount || 0);
+      if (dRes.database) setDbStatus(dRes.database);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDbReconnect = async () => {
+    setDbBusy(true);
+    setDbMsg(null);
+    try {
+      const res = await safeFetchJson<{
+        ok: boolean;
+        error?: string;
+        database: typeof dbStatus;
+      }>("/api/database/reconnect", { method: "POST" });
+      if (res.database) setDbStatus(res.database);
+      setDbMsg(
+        res.ok
+          ? "Connected to MongoDB and synced existing data!"
+          : res.error || "MongoDB connection failed."
+      );
+    } catch (err) {
+      setDbMsg(err instanceof Error ? err.message : "Reconnect failed.");
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const handleDbMigrate = async () => {
+    setDbBusy(true);
+    setDbMsg(null);
+    try {
+      const res = await safeFetchJson<{
+        migrated: {
+          projectsSynced: number;
+          glossarySynced: number;
+          tmSynced: number;
+          jobsSynced: number;
+        };
+        database: typeof dbStatus;
+      }>("/api/database/migrate", { method: "POST" });
+      if (res.database) setDbStatus(res.database);
+      setDbMsg(
+        `Synced ${res.migrated.projectsSynced} projects, ${res.migrated.glossarySynced} glossary terms, ${res.migrated.tmSynced} TM entries, and ${res.migrated.jobsSynced} jobs to MongoDB.`
+      );
+    } catch (err) {
+      setDbMsg(err instanceof Error ? err.message : "Migration failed.");
+    } finally {
+      setDbBusy(false);
     }
   };
 
@@ -147,6 +213,59 @@ export function AiProvidersView({ uiLang }: AiProvidersViewProps) {
 
   return (
     <div className="space-y-6">
+      {/* MongoDB Database Status Card */}
+      <div className="rounded-2xl border border-[#2A1F47] bg-[#130D24] p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-purple-300">
+              <Database className="h-4 w-4" />
+              <span>MONGODB DATABASE ENGINE</span>
+            </div>
+            <h2 className="mt-1 text-lg font-bold text-white">
+              {dbStatus?.connected
+                ? `Connected to MongoDB (${dbStatus.dbName})`
+                : "MongoDB Not Connected (Filesystem Fallback Active)"}
+            </h2>
+            <p className="mt-1 text-xs text-slate-400">
+              {dbStatus?.connected
+                ? `Collections: ${dbStatus.collections.projects} projects · ${dbStatus.collections.glossary} glossary · ${dbStatus.collections.translationMemory} TM · ${dbStatus.collections.jobs} jobs`
+                : dbStatus?.lastError ||
+                  "Set MONGODB_URI in your .env file to enable MongoDB persistence."}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={dbBusy}
+              onClick={handleDbReconnect}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#3B2963] bg-[#1E1436] px-3.5 py-2 text-xs font-semibold text-purple-200 hover:border-purple-400/50 disabled:opacity-50"
+            >
+              {dbBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>Reconnect MongoDB</span>
+            </button>
+            <button
+              type="button"
+              disabled={dbBusy || !dbStatus?.connected}
+              onClick={handleDbMigrate}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-45"
+            >
+              <Database className="h-3.5 w-3.5" />
+              <span>Sync Local → MongoDB</span>
+            </button>
+          </div>
+        </div>
+        {dbMsg && (
+          <p className="mt-3 text-xs text-purple-200 bg-[#18102E] border border-[#2A1F47] rounded-xl px-3.5 py-2">
+            {dbMsg}
+          </p>
+        )}
+      </div>
+
       <div className="rounded-2xl border border-[#2A1F47] bg-[#130D24] p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>

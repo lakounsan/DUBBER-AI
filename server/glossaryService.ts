@@ -1,6 +1,11 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import {
+  deleteGlossaryEntryFromMongo,
+  syncGlossaryEntryToMongo,
+  syncTranslationMemoryToMongo,
+} from "./db.ts";
 import { DATA_ROOT, ensureDirectories } from "./storage.ts";
 import type { GlossaryEntry, TranslationMemoryEntry } from "./types.ts";
 
@@ -37,6 +42,7 @@ export function addGlossaryEntry(input: {
   };
   list.unshift(entry);
   fs.writeFileSync(GLOSSARY_FILE(), JSON.stringify(list, null, 2), "utf-8");
+  void syncGlossaryEntryToMongo(entry);
   return entry;
 }
 
@@ -45,6 +51,7 @@ export function deleteGlossaryEntry(id: string): boolean {
   const next = list.filter((e) => e.id !== id);
   if (next.length === list.length) return false;
   fs.writeFileSync(GLOSSARY_FILE(), JSON.stringify(next, null, 2), "utf-8");
+  void deleteGlossaryEntryFromMongo(id);
   return true;
 }
 
@@ -96,6 +103,7 @@ export function upsertTranslationMemory(
   }
   const merged = Array.from(byKey.values()).slice(0, 2000);
   fs.writeFileSync(TM_FILE(), JSON.stringify(merged, null, 2), "utf-8");
+  void syncTranslationMemoryToMongo(merged);
 }
 
 export function buildGlossaryPromptSection(targetLanguage: string): string {
