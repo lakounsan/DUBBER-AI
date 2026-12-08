@@ -1,0 +1,684 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AiStudioView } from "./components/AiStudioView";
+import { HistoryView } from "./components/HistoryView";
+import { HomeDashboard } from "./components/HomeDashboard";
+import { NavShell } from "./components/NavShell";
+import { NotificationToasts } from "./components/NotificationToasts";
+import { ProjectsQueueView } from "./components/ProjectsQueueView";
+import { SettingsView } from "./components/SettingsView";
+import { DEFAULT_ENGINE_SETTINGS } from "./i18n/strings";
+import { fetchJsonWithRetry } from "./utils/safeFetchJson";
+import {
+  EngineSettings,
+  JobToast,
+  NavTab,
+  NotificationPreferences,
+  ProcessingStatus,
+  ProjectRecord,
+  ProviderStatus,
+  StudioSubTab,
+  UiLang,
+} from "./types";
+import {
+  BrowserNotificationPermission,
+  getBrowserNotificationPermission,
+  playNotificationChime,
+  requestBrowserNotificationPermission,
+  restoreDocumentTitle,
+  sendBrowserJobNotification,
+  setBackgroundTabAlertTitle,
+} from "./utils/notifications";
+
+const SETTINGS_KEY = "dubber_engine_settings_v1";
+const UI_LANG_KEY = "dubber_ui_lang_v1";
+const NOTIF_PREFS_KEY = "dubber_notification_prefs_v1";
+
+const DEFAULT_NOTIFICATION_PREFS: NotificationPreferences = {
+  browserPush: true,
+  soundChime: true,
+  tabTitleAlert: true,
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [studioSubTab, setStudioSubTab] = useState<StudioSubTab>("translate");
+  const [uiLang, setUiLang] = useState<UiLang>(() => {
+    const saved = localStorage.getItem(UI_LANG_KEY);
+    return saved === "en" ? "en" : "km";
+  });
+
+  const [settings, setSettings] = useState<EngineSettings>(() => {
+    try {
+      const saved = localStorage.getItem(SETTINGS_KEY);
+      return saved
+        ? { ...DEFAULT_ENGINE_SETTINGS, ...JSON.parse(saved) }
+        : DEFAULT_ENGINE_SETTINGS;
+    } catch {
+      return DEFAULT_ENGINE_SETTINGS;
+    }
+  });
+
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(
+    null
+  );
+
+  const [uploading, setUploading] = useState(false);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+  const [queueRunning, setQueueRunning] = useState(false);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [studioJobWatch, setStudioJobWatch] = useState(false);
+
+  const [notificationPrefs, setNotificationPrefs] =
+    useState<NotificationPreferences>(() => {
+      try {
+        const saved = localStorage.getItem(NOTIF_PREFS_KEY);
+        return saved
+          ? { ...DEFAULT_NOTIFICATION_PREFS, ...JSON.parse(saved) }
+          : DEFAULT_NOTIFICATION_PREFS;
+      } catch {
+        return DEFAULT_NOTIFICATION_PREFS;
+      }
+    });
+  const [notificationPermission, setNotificationPermission] =
+    useState<BrowserNotificationPermission>(() =>
+      getBrowserNotificationPermission()
+    );
+  const [toasts, setToasts] = useState<JobToast[]>([]);
+
+  const queuePausedRef = useRef(false);
+  const quickImportRef = useRef<HTMLInputElement | null>(null);
+  const prevStatusesRef = useRef<Map<string, ProcessingStatus>>(new Map());
+  const statusesInitializedRef = useRef(false);
+  const notifiedKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    localStorage.setItem(UI_LANG_KEY, uiLang);
+  }, [uiLang]);
+
+  useEffect(() => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  }, [settings]);
+
+  useEffect(() => {
+    localStorage.setItem(NOTIF_PREFS_KEY, JSON.stringify(notificationPrefs));
+  }, [notificationPrefs]);
+
+  // Clear background tab title indicator when user returns to this tab
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (!document.hidden) {
+        restoreDocumentTitle();
+      }
+    };
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    window.addEventListener("focus", onFocusOrVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      window.removeEventListener("focus", onFocusOrVisible);
+    };
+  }, []);
+
+  const dispatchOutcomeAlert = useCallback(
+    (params: {
+      projectId: string;
+      title: string;
+      status: "Completed" | "Failed";
+      message: string;
+      downloadFile?: string;
+      dedupeKey?: string;
+    }) => {
+      if (params.dedupeKey) {
+        if (notifiedKeysRef.current.has(params.dedupeKey)) return;
+        notifiedKeysRef.current.add(params.dedupeKey);
+      }
+
+      const toastId = `toast-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+      const toast: JobToast = {
+        id: toastId,
+        projectId: params.projectId,
+        title: params.title,
+        status: params.status,
+        message: params.message,
+        downloadFile: params.downloadFile,
+        createdAt: new Date().toISOString(),
+      };
+
+      setToasts((prev) => [toast, ...prev].slice(0, 4));
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== toastId));
+      }, 10000);
+
+      if (notificationPrefs.soundChime) {
+        playNotificationChime(params.status);
+      }
+
+      if (notificationPrefs.tabTitleAlert) {
+        setBackgroundTabAlertTitle(params.title, params.status);
+      }
+
+      if (notificationPrefs.browserPush) {
+        const headline =
+          params.status === "Completed"
+            ? uiLang === "km"
+              ? `រួចរាល់៖ ${params.title}`
+              : `Render Completed: ${params.title}`
+            : uiLang === "km"
+              ? `បរាជ័យ៖ ${params.title}`
+              : `Render Failed: ${params.title}`;
+
+        sendBrowserJobNotification({
+          title: headline,
+          body: params.message,
+          tag: `dubber-job-${params.projectId}`,
+          onClick: () => {
+            setActiveProjectId(params.projectId);
+            setStudioSubTab("translate");
+            setActiveTab("studio");
+          },
+        });
+      }
+    },
+    [notificationPrefs, uiLang]
+  );
+
+  const inspectStatusTransitions = useCallback(
+    (list: ProjectRecord[]) => {
+      if (!statusesInitializedRef.current) {
+        const initialMap = new Map<string, ProcessingStatus>();
+        list.forEach((p) => initialMap.set(p.id, p.status));
+        prevStatusesRef.current = initialMap;
+        statusesInitializedRef.current = true;
+        return;
+      }
+
+      const nextMap = new Map<string, ProcessingStatus>();
+      for (const proj of list) {
+        nextMap.set(proj.id, proj.status);
+        const prev = prevStatusesRef.current.get(proj.id);
+        const wasNonTerminal =
+          prev !== undefined &&
+          prev !== "Completed" &&
+          prev !== "Failed" &&
+          prev !== "Cancelled";
+
+        if (
+          wasNonTerminal &&
+          (proj.status === "Completed" || proj.status === "Failed")
+        ) {
+          const downloadFile =
+            proj.files.dubbedVideo || proj.files.recapVideo || undefined;
+          const msg =
+            proj.status === "Completed"
+              ? uiLang === "km"
+                ? "វីដេអូ MP4 ត្រូវបានផលិតរួចរាល់ និងរក្សាទុកក្នុង DUBBER_OUTPUT។"
+                : "Your MP4 video render finished and is ready in DUBBER_OUTPUT."
+              : proj.errorMessage ||
+                (uiLang === "km"
+                  ? "ដំណើរការបង្កើតវីដេអូបានជួបបញ្ហា។"
+                  : "Video processing encountered an error.");
+
+          dispatchOutcomeAlert({
+            projectId: proj.id,
+            title: proj.title,
+            status: proj.status,
+            message: msg,
+            downloadFile,
+            dedupeKey: `${proj.id}:${proj.updatedAt}:${proj.status}`,
+          });
+        }
+      }
+      prevStatusesRef.current = nextMap;
+    },
+    [dispatchOutcomeAlert, uiLang]
+  );
+
+  const fetchProjects = useCallback(async () => {
+    try {
+      const { res, data } = await fetchJsonWithRetry<{
+        projects?: ProjectRecord[];
+        storage?: ProviderStatus["storage"];
+      }>("/api/projects");
+      if (!res.ok) return;
+      const list = (data.projects || []) as ProjectRecord[];
+      inspectStatusTransitions(list);
+      setProjects(list);
+      setActiveProjectId((curr) =>
+        curr && list.some((p) => p.id === curr) ? curr : list[0]?.id || null
+      );
+      const nextStorage = data.storage;
+      if (nextStorage) {
+        setProviderStatus((prev) =>
+          prev ? { ...prev, storage: nextStorage } : prev
+        );
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, [inspectStatusTransitions]);
+
+  const fetchProviderStatus = useCallback(async () => {
+    try {
+      const { res, data } = await fetchJsonWithRetry<ProviderStatus>(
+        "/api/providers/status"
+      );
+      if (!res.ok) return;
+      setProviderStatus(data);
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchProjects();
+    fetchProviderStatus();
+  }, [fetchProjects, fetchProviderStatus]);
+
+  // Poll active background jobs every 1.2s while any project is processing
+  const hasActiveJob = projects.some(
+    (p) =>
+      p.status !== "Waiting" &&
+      p.status !== "Completed" &&
+      p.status !== "Failed" &&
+      p.status !== "Cancelled"
+  );
+
+  useEffect(() => {
+    if (!hasActiveJob && !queueRunning && !studioJobWatch) return;
+    const timer = setInterval(() => {
+      fetchProjects();
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [hasActiveJob, queueRunning, studioJobWatch, fetchProjects]);
+
+  useEffect(() => {
+    if (!studioJobWatch) return;
+    const timeout = setTimeout(() => setStudioJobWatch(false), 15000);
+    return () => clearTimeout(timeout);
+  }, [studioJobWatch]);
+
+  async function handleRequestNotificationPermission() {
+    const perm = await requestBrowserNotificationPermission();
+    setNotificationPermission(perm);
+  }
+
+  async function handleNavNotificationButtonClick() {
+    if (notificationPermission === "default") {
+      await handleRequestNotificationPermission();
+    } else {
+      setActiveTab("settings");
+    }
+  }
+
+  function handleTestNotification(outcome: "Completed" | "Failed") {
+    const sampleProj = projects[0];
+    dispatchOutcomeAlert({
+      projectId: sampleProj?.id || "test-preview",
+      title: sampleProj?.title || "Demo_Video.mp4",
+      status: outcome,
+      message:
+        outcome === "Completed"
+          ? uiLang === "km"
+            ? "ការសាកល្បង៖ វីដេអូត្រូវបានផលិតរួចរាល់ (ដំណើរការទោះបីនៅ Tab ផ្សេង)។"
+            : "Test alert: Video render completed successfully."
+          : uiLang === "km"
+            ? "ការសាកល្បង៖ ការផលិតវីដេអូបានបរាជ័យ។"
+            : "Test alert: Video render failed.",
+      downloadFile: sampleProj?.files.dubbedVideo,
+    });
+  }
+
+  async function handleUploadFiles(files: FileList | File[]) {
+    const fileArray = Array.from(files).filter((f) =>
+      f.type.startsWith("video/") ||
+      /\.(mp4|mov|webm|mkv|avi)$/i.test(f.name)
+    );
+    if (fileArray.length === 0) {
+      setGlobalError("Please select valid video files (MP4, MOV, WebM, MKV).");
+      return;
+    }
+
+    setUploading(true);
+    setGlobalError(null);
+    try {
+      const formData = new FormData();
+      fileArray.forEach((f) => formData.append("videos", f));
+      formData.append("targetLanguage", settings.targetLanguage || "km");
+
+      const { res, data } = await fetchJsonWithRetry<{
+        projects?: ProjectRecord[];
+        error?: string;
+      }>("/api/videos/upload", {
+        method: "POST",
+        body: formData,
+      });
+      if (!res.ok) {
+        throw new Error(data.error || "Video upload failed.");
+      }
+
+      const uploaded = (data.projects || []) as ProjectRecord[];
+      await fetchProjects();
+      await fetchProviderStatus();
+      if (uploaded[0]) {
+        setActiveProjectId(uploaded[0].id);
+      }
+      setActiveTab("projects");
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error ? err.message : "Failed to upload video."
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function runQueueLoop(
+    initialProjects: ProjectRecord[],
+    resume = false
+  ) {
+    setQueueRunning(true);
+    setQueuePaused(false);
+    queuePausedRef.current = false;
+
+    const waitingIds = initialProjects
+      .filter((p) => p.status === "Waiting")
+      .map((p) => p.id);
+
+    for (const id of waitingIds) {
+      if (queuePausedRef.current) break;
+      try {
+        await fetchJsonWithRetry(`/api/projects/${id}/process`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ settings, resume }),
+        });
+      } catch {
+        // Project error state persisted server-side
+      }
+      await fetchProjects();
+      await fetchProviderStatus();
+    }
+
+    setQueueRunning(false);
+  }
+
+  function handleStartQueue() {
+    runQueueLoop(projects);
+  }
+
+  function handlePauseQueue() {
+    queuePausedRef.current = true;
+    setQueuePaused(true);
+  }
+
+  function handleResumeQueue() {
+    queuePausedRef.current = false;
+    setQueuePaused(false);
+    runQueueLoop(projects);
+  }
+
+  async function handleCancelProject(projectId: string) {
+    await fetchJsonWithRetry(`/api/projects/${projectId}/cancel`, {
+      method: "POST",
+    });
+    await fetchProjects();
+  }
+
+  function handleRetryFailed() {
+    const reset = projects.map((p) =>
+      p.status === "Failed" || p.status === "Cancelled"
+        ? { ...p, status: "Waiting" as const, progress: 0, errorMessage: undefined }
+        : p
+    );
+    setProjects(reset);
+    runQueueLoop(reset, true);
+  }
+
+  async function handleRetryProject(projectId: string) {
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              status: "Waiting" as const,
+              progress: 0,
+              errorMessage: undefined,
+            }
+          : p
+      )
+    );
+    setStudioJobWatch(true);
+    try {
+      await fetchJsonWithRetry(`/api/projects/${projectId}/process`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ settings, resume: true }),
+      });
+    } catch {
+      // Status persisted server-side
+    } finally {
+      setStudioJobWatch(false);
+      await fetchProjects();
+      await fetchProviderStatus();
+    }
+  }
+
+  function handleReorder(projectId: string, direction: "up" | "down") {
+    const idx = projects.findIndex((p) => p.id === projectId);
+    if (idx < 0) return;
+    const swapIdx = direction === "up" ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= projects.length) return;
+    const next = [...projects];
+    const tmp = next[idx];
+    next[idx] = next[swapIdx];
+    next[swapIdx] = tmp;
+    setProjects(next);
+  }
+
+  async function handleRemoveProject(projectId: string) {
+    await fetch(`/api/projects/${projectId}`, { method: "DELETE" });
+    await fetchProjects();
+    await fetchProviderStatus();
+  }
+
+  async function handleRemoveAll() {
+    for (const p of projects) {
+      await fetch(`/api/projects/${p.id}`, { method: "DELETE" });
+    }
+    await fetchProjects();
+    await fetchProviderStatus();
+  }
+
+  async function handleRenameProject(projectId: string, newTitle: string) {
+    const res = await fetch(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: newTitle }),
+    });
+    if (res.ok) {
+      await fetchProjects();
+    }
+  }
+
+  const activeProject =
+    projects.find((p) => p.id === activeProjectId) || projects[0] || null;
+
+  const activeQueueCount = projects.filter(
+    (p) => p.status !== "Completed" && p.status !== "Cancelled"
+  ).length;
+
+  return (
+    <div className="min-h-screen bg-[#0B0714] text-slate-100">
+      <input
+        ref={quickImportRef}
+        type="file"
+        multiple
+        accept="video/*"
+        onChange={(e) => {
+          if (e.target.files?.length) handleUploadFiles(e.target.files);
+          e.target.value = "";
+        }}
+        className="hidden"
+      />
+
+      <NavShell
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        uiLang={uiLang}
+        onToggleUiLang={() => setUiLang((l) => (l === "km" ? "en" : "km"))}
+        onTriggerImport={() => quickImportRef.current?.click()}
+        activeQueueCount={activeQueueCount}
+        notificationPermission={notificationPermission}
+        onNotificationButtonClick={handleNavNotificationButtonClick}
+      />
+
+      {/* Main Content Area offset for Desktop Rail + Mobile Bottom Nav */}
+      <main className="md:pl-[220px] pb-24 md:pb-10">
+        <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6">
+          {globalError && (
+            <div
+              role="alert"
+              className="mb-4 flex items-center justify-between rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-xs font-medium text-rose-200"
+            >
+              <span>{globalError}</span>
+              <button
+                type="button"
+                onClick={() => setGlobalError(null)}
+                className="font-bold text-rose-300 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {activeTab === "home" && (
+            <HomeDashboard
+              uiLang={uiLang}
+              projects={projects}
+              providerStatus={providerStatus}
+              onTriggerImport={() => quickImportRef.current?.click()}
+              onOpenStudio={(sub) => {
+                setStudioSubTab(sub);
+                setActiveTab("studio");
+              }}
+              onNavigate={setActiveTab}
+              onSelectProject={(id, sub) => {
+                setActiveProjectId(id);
+                if (sub) setStudioSubTab(sub);
+                setActiveTab("studio");
+              }}
+            />
+          )}
+
+          {activeTab === "projects" && (
+            <ProjectsQueueView
+              uiLang={uiLang}
+              projects={projects}
+              activeProjectId={activeProjectId}
+              queueRunning={queueRunning}
+              queuePaused={queuePaused}
+              uploading={uploading}
+              onUploadFiles={handleUploadFiles}
+              onStartQueue={handleStartQueue}
+              onPauseQueue={handlePauseQueue}
+              onResumeQueue={handleResumeQueue}
+              onCancelProject={handleCancelProject}
+              onRetryFailed={handleRetryFailed}
+              onRetryProject={handleRetryProject}
+              onReorder={handleReorder}
+              onRemoveProject={handleRemoveProject}
+              onRemoveAll={handleRemoveAll}
+              onRenameProject={handleRenameProject}
+              onOpenInStudio={(id, sub) => {
+                setActiveProjectId(id);
+                setStudioSubTab(sub);
+                setActiveTab("studio");
+              }}
+            />
+          )}
+
+          {activeTab === "studio" && (
+            <AiStudioView
+              uiLang={uiLang}
+              subTab={studioSubTab}
+              onSelectSubTab={setStudioSubTab}
+              projects={projects}
+              activeProject={activeProject}
+              onSelectProject={setActiveProjectId}
+              onUpdateProject={(updated) => {
+                setProjects((prev) => {
+                  const next = prev.map((p) =>
+                    p.id === updated.id ? updated : p
+                  );
+                  inspectStatusTransitions(next);
+                  return next;
+                });
+              }}
+              settings={settings}
+              onGoToProjects={() => setActiveTab("projects")}
+              onJobStarted={() => setStudioJobWatch(true)}
+            />
+          )}
+
+          {activeTab === "history" && (
+            <HistoryView
+              uiLang={uiLang}
+              projects={projects}
+              onOpenProject={(id, sub) => {
+                setActiveProjectId(id);
+                setStudioSubTab(sub);
+                setActiveTab("studio");
+              }}
+            />
+          )}
+
+          {activeTab === "settings" && (
+            <SettingsView
+              uiLang={uiLang}
+              settings={settings}
+              onChangeSettings={setSettings}
+              providerStatus={providerStatus}
+              onRefreshProviderStatus={fetchProviderStatus}
+              notificationPrefs={notificationPrefs}
+              onChangeNotificationPrefs={setNotificationPrefs}
+              notificationPermission={notificationPermission}
+              onRequestNotificationPermission={
+                handleRequestNotificationPermission
+              }
+              onTestNotification={handleTestNotification}
+            />
+          )}
+
+          <footer className="mt-10 border-t border-[#2A1F47]/70 pt-5 pb-2 text-center text-xs text-slate-500">
+            @ 2027 Development by KIMSAN
+          </footer>
+        </div>
+      </main>
+
+      <NotificationToasts
+        uiLang={uiLang}
+        toasts={toasts}
+        onDismiss={(id) =>
+          setToasts((prev) => prev.filter((t) => t.id !== id))
+        }
+        onOpenProject={(projectId) => {
+          if (projects.some((p) => p.id === projectId)) {
+            setActiveProjectId(projectId);
+            setStudioSubTab("translate");
+            setActiveTab("studio");
+          } else {
+            setActiveTab("projects");
+          }
+        }}
+      />
+    </div>
+  );
+}

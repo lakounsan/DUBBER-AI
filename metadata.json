@@ -1,0 +1,6 @@
+{
+  "name": "DUBBER AI — បកប្រែ និងសម្រាយរឿង",
+  "description": "កម្មវិធី AI ជំនួយការបកប្រែភាសា អក្សររត់ភាពយន្ត និងសម្រាយរឿងប្រកបដោយភាពទាក់ទាញ",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
