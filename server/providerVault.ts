@@ -134,6 +134,15 @@ const PROVIDER_DEFS: ProviderDefinition[] = [
     defaultBaseUrl: "https://api.openai.com/v1",
   },
   {
+    id: "deepl",
+    name: "DeepL Translator API",
+    category: "llm",
+    defaultModel: "deepl-free",
+    availableModels: ["deepl-free", "deepl-pro"],
+    envKey: "DEEPL_API_KEY",
+    defaultBaseUrl: "https://api-free.deepl.com/v2",
+  },
+  {
     id: "whisper",
     name: "Local Whisper CLI",
     category: "stt",
@@ -201,10 +210,11 @@ const PROVIDER_DEFS: ProviderDefinition[] = [
   },
   {
     id: "local_ai",
-    name: "Local AI (Ollama / LM Studio)",
+    name: "Local / Cloud Ollama AI",
     category: "llm",
     defaultModel: "llama3.1",
     availableModels: ["llama3.1", "qwen2.5", "mistral", "gemma2"],
+    envKey: "OLLAMA_API_KEY",
     defaultBaseUrl: "http://127.0.0.1:11434/v1",
   },
 ];
@@ -380,6 +390,29 @@ export async function testProviderConnection(
       return recordResult(true, "Connected to OpenAI API successfully.");
     }
 
+    if (id === "deepl") {
+      if (!secret.apiKey) {
+        return recordResult(false, "DeepL API key is not configured.");
+      }
+      const base = secret.apiKey.endsWith(":fx")
+        ? "https://api-free.deepl.com/v2"
+        : "https://api.deepl.com/v2";
+      const resp = await fetch(`${base}/usage`, {
+        headers: { Authorization: `DeepL-Auth-Key ${secret.apiKey}` },
+      });
+      if (!resp.ok) {
+        return recordResult(false, `DeepL returned HTTP ${resp.status}.`);
+      }
+      const usage = (await resp.json()) as {
+        character_count?: number;
+        character_limit?: number;
+      };
+      return recordResult(
+        true,
+        `Connected to DeepL (${usage.character_count ?? 0}/${usage.character_limit ?? 0} chars used).`
+      );
+    }
+
     if (id === "elevenlabs") {
       if (!secret.apiKey) {
         return recordResult(false, "ElevenLabs API key is not configured.");
@@ -437,7 +470,10 @@ export async function testProviderConnection(
 
     if (id === "local_ai") {
       const base = secret.baseUrl || "http://127.0.0.1:11434/v1";
+      const headers: Record<string, string> = {};
+      if (secret.apiKey) headers.Authorization = `Bearer ${secret.apiKey}`;
       const resp = await fetch(`${base.replace(/\/$/, "")}/models`, {
+        headers,
         signal: AbortSignal.timeout(4000),
       });
       if (!resp.ok) {

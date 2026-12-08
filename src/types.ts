@@ -127,6 +127,7 @@ export interface ExportFileRecord {
 export type ExternalProviderId =
   | "gemini"
   | "openai"
+  | "deepl"
   | "whisper"
   | "elevenlabs"
   | "google_tts"

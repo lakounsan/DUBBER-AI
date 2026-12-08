@@ -250,6 +250,79 @@ async function translateWithOpenAICompatible(params: {
 }
 
 /**
+ * DeepL API batch subtitle translation.
+ */
+async function translateWithDeepL(params: {
+  segments: SubtitleSegment[];
+  targetLanguage: string;
+}): Promise<SubtitleSegment[]> {
+  const secret = getProviderSecret("deepl");
+  if (!secret.apiKey) throw new Error("DeepL API key is not configured.");
+  const base = secret.apiKey.endsWith(":fx")
+    ? "https://api-free.deepl.com/v2"
+    : "https://api.deepl.com/v2";
+
+  const langMap: Record<string, string> = {
+    english: "EN-US",
+    en: "EN-US",
+    chinese: "ZH",
+    zh: "ZH",
+    japanese: "JA",
+    ja: "JA",
+    korean: "KO",
+    ko: "KO",
+    french: "FR",
+    fr: "FR",
+    german: "DE",
+    de: "DE",
+    spanish: "ES",
+    es: "ES",
+    thai: "TH",
+    th: "TH",
+    vietnamese: "VI",
+    vi: "VI",
+    indonesian: "ID",
+    id: "ID",
+  };
+  const targetLang =
+    langMap[params.targetLanguage.toLowerCase()] ||
+    params.targetLanguage.toUpperCase().slice(0, 2);
+
+  const resp = await fetch(`${base}/translate`, {
+    method: "POST",
+    headers: {
+      Authorization: `DeepL-Auth-Key ${secret.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      text: params.segments.map((s) => s.originalText),
+      target_lang: targetLang,
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(
+      `DeepL translation failed (${resp.status}): ${(await resp.text()).slice(0, 180)}`
+    );
+  }
+  const data = (await resp.json()) as {
+    translations?: Array<{ text: string }>;
+  };
+  const updated = params.segments.map((seg, i) => ({
+    ...seg,
+    translatedText: data.translations?.[i]?.text || seg.originalText,
+  }));
+  upsertTranslationMemory(
+    updated.map((s) => ({
+      sourceText: s.originalText,
+      translatedText: s.translatedText,
+      sourceLang: "auto",
+      targetLang: params.targetLanguage,
+    }))
+  );
+  return updated;
+}
+
+/**
  * Unified Translation dispatcher.
  */
 export async function translateWithSelectedProvider(params: {
@@ -259,6 +332,12 @@ export async function translateWithSelectedProvider(params: {
   mode?: string;
   settings?: Partial<EngineSettings>;
 }): Promise<SubtitleSegment[]> {
+  if (params.provider === "deepl") {
+    return translateWithDeepL({
+      segments: params.segments,
+      targetLanguage: params.targetLanguage,
+    });
+  }
   if (params.provider === "openai" || params.provider === "local_ai") {
     return translateWithOpenAICompatible({
       provider: params.provider,
